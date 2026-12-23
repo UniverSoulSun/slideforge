@@ -321,8 +321,56 @@ Enjoy creating your presentations!
     // the DOM rather than by string-splitting the HTML: a string split on
     // "<hr>" can cut through an attribute value and re-assemble markup that
     // the sanitizer already neutralised.
-    function buildSlides(markdownText) {
-        const fragment = DOMPurify.sanitize(marked.parse(markdownText), {
+    //
+    // Standard Markdown reads "text" with "---" right under it as a heading.
+    // Here "---" always means "new slide", so that one rule is switched off
+    // ("===" headings still work). Returning false means "use marked's own rule".
+    if (typeof marked !== 'undefined') {
+        marked.use({
+            tokenizer: {
+                lheading(src) {
+                    const match = this.rules.block.lheading.exec(src);
+                    return match && match[2].startsWith('-') ? undefined : false;
+                }
+            }
+        });
+    }
+
+    // Decks from Marp, Obsidian and similar tools can open with a settings
+    // block (front matter). It is not slide content. Returns its length, or 0.
+    function frontMatterLength(text) {
+        const match = /^---[ \t]*\n((?:[ \t]*\n|#.*\n|[ \t]+.*\n|- .*\n|[\w-]+:(?:[ \t].*)?\n)+)---[ \t]*(?:\n|$)/.exec(text);
+        return match && /^[\w-]+:/m.test(match[1]) ? match[0].length : 0;
+    }
+
+    // Where each slide starts in the Markdown, so the preview can follow the cursor.
+    let slideStarts = [0];
+
+    function findSlideStarts(tokens, offset) {
+        const starts = [0];
+        let position = offset;
+        let hasContent = false;
+        tokens.forEach((token) => {
+            position += token.raw.length;
+            if (token.type === 'hr') {
+                // A "---" before any content does not make an empty first slide.
+                if (hasContent) starts.push(position);
+                hasContent = true;
+            } else if (token.type !== 'space' && token.type !== 'def') {
+                hasContent = true;
+            }
+        });
+        return starts;
+    }
+
+    function parseMarkdown(markdownText) {
+        const skipped = frontMatterLength(markdownText);
+        const tokens = marked.lexer(markdownText.slice(skipped));
+        return { html: marked.parser(tokens), starts: findSlideStarts(tokens, skipped) };
+    }
+
+    function buildSlides(html) {
+        const fragment = DOMPurify.sanitize(html, {
             RETURN_DOM_FRAGMENT: true
         });
 
@@ -334,6 +382,9 @@ Enjoy creating your presentations!
                 groups[groups.length - 1].push(node);
             }
         });
+
+        const isBlank = (nodes) => nodes.every((node) => node.nodeType !== Node.ELEMENT_NODE && !node.textContent.trim());
+        if (groups.length > 1 && isBlank(groups[0])) groups.shift();
 
         return groups.map((nodes, index) => {
             const slide = document.createElement('div');
@@ -431,6 +482,24 @@ Enjoy creating your presentations!
     let renderGeneration = 0;
     let diagramTracked = false;
 
+    // Finished diagrams, keyed by their source. The preview is rebuilt as you
+    // type; reusing them means only a diagram you actually edit is redrawn.
+    const diagramCache = new Map();
+
+    function placeCachedDiagrams(slides) {
+        const inUse = new Set();
+        slides.forEach((slide) => {
+            slide.querySelectorAll('pre > code.language-mermaid').forEach((code) => {
+                const source = code.textContent;
+                const drawn = diagramCache.get(source);
+                if (!drawn) return;
+                inUse.add(source);
+                code.parentElement.replaceWith(drawn.cloneNode(true));
+            });
+        });
+        return inUse;
+    }
+
     async function renderDiagrams(generation) {
         const blocks = Array.from(previewContent.querySelectorAll('pre > code.language-mermaid'));
         if (blocks.length === 0) return;
@@ -450,11 +519,21 @@ Enjoy creating your presentations!
             return;
         }
 
+        // Mermaid sizes boxes by measuring text, so the font has to be there first.
+        try {
+            await document.fonts.load('15px "Bricolage Grotesque"');
+        } catch {
+            // Falls back to the system font.
+        }
+        if (generation !== renderGeneration) return;
+
         const nodes = [];
+        const sources = new Map();
         blocks.forEach((code) => {
             const diagram = document.createElement('div');
             diagram.className = 'mermaid';
             diagram.textContent = code.textContent; // text only, never HTML
+            sources.set(diagram, code.textContent);
             code.parentElement.replaceWith(diagram);
             nodes.push(diagram);
         });
@@ -473,11 +552,14 @@ Enjoy creating your presentations!
         if (generation !== renderGeneration) return;
 
         nodes.forEach((diagram) => {
-            if (!diagram.querySelector('svg')) {
+            if (diagram.querySelector('svg')) {
+                diagramCache.set(sources.get(diagram), diagram.cloneNode(true));
+            } else {
                 const message = document.createElement('div');
                 message.className = 'mermaid-error';
                 message.textContent = 'This diagram has a syntax error. Check the mermaid block in the editor.';
                 diagram.replaceWith(message);
+                diagramCache.set(sources.get(diagram), message.cloneNode(true));
             }
         });
     }
@@ -504,9 +586,16 @@ Enjoy creating your presentations!
         const generation = ++renderGeneration;
         try {
             if (!markdownEditor.value.trim()) {
+                slideStarts = [0];
+                diagramCache.clear();
                 renderEmptyState();
             } else {
-                previewContent.replaceChildren(...buildSlides(markdownEditor.value));
+                const parsed = parseMarkdown(markdownEditor.value);
+                const slides = buildSlides(parsed.html);
+                const inUse = placeCachedDiagrams(slides);
+                diagramCache.forEach((_, source) => { if (!inUse.has(source)) diagramCache.delete(source); });
+                previewContent.replaceChildren(...slides);
+                slideStarts = parsed.starts;
             }
         } catch (error) {
             console.error('Markdown rendering error:', error);
@@ -520,7 +609,10 @@ Enjoy creating your presentations!
 
     function scheduleRender() {
         clearTimeout(renderTimer);
-        renderTimer = setTimeout(renderMarkdown, RENDER_DELAY_MS);
+        renderTimer = setTimeout(() => {
+            renderMarkdown();
+            followCursor();
+        }, RENDER_DELAY_MS);
     }
 
     // Export/print must see the latest text with diagrams finished.
@@ -528,9 +620,75 @@ Enjoy creating your presentations!
         return renderTimer !== null ? renderMarkdown() : lastRender;
     }
 
+    // Types text into the editor the way a person would, so the browser's own
+    // undo (Ctrl+Z) keeps working. Assigning .value directly leaves the undo
+    // history out of step, and undoing then scrambles the text.
+    let insertingText = false;
+    function typeIntoEditor(text, start, end) {
+        markdownEditor.focus({ preventScroll: true });
+        markdownEditor.setSelectionRange(start, end);
+        let done = false;
+        insertingText = true;
+        try {
+            done = document.activeElement === markdownEditor
+                && document.execCommand(text ? 'insertText' : 'delete', false, text);
+        } catch {
+            done = false;
+        }
+        insertingText = false;
+        if (!done) markdownEditor.setRangeText(text, start, end, 'end');
+    }
+
     function setEditorValue(value) {
-        markdownEditor.value = value;
+        const opener = document.activeElement;
+        typeIntoEditor(value, 0, markdownEditor.value.length);
+        // Browsers normalise line endings; anything else unexpected gets the plain route.
+        if (markdownEditor.value !== value.replace(/\r\n?/g, '\n')) markdownEditor.value = value;
+        markdownEditor.setSelectionRange(0, 0);
+        markdownEditor.scrollTop = 0;
+        if (opener !== markdownEditor) markdownEditor.blur(); // no surprise phone keyboard
         renderMarkdown();
+        previewContent.scrollTop = 0;
+        scrolledByHand = false;
+    }
+
+    // ---------- Preview follows the cursor ----------
+    function cursorSlideIndex() {
+        const position = markdownEditor.selectionStart;
+        let index = 0;
+        while (index + 1 < slideStarts.length && slideStarts[index + 1] <= position) index++;
+        return index;
+    }
+
+    let scrolledByHand = false;
+    ['wheel', 'touchmove', 'pointerdown', 'keydown'].forEach((type) => {
+        previewContent.addEventListener(type, () => { scrolledByHand = true; }, { passive: true });
+    });
+
+    let followedSlide = 0;
+    function followCursor() {
+        if (renderTimer !== null) return; // text changed; the render will call back
+        const index = cursorSlideIndex();
+        const slide = previewContent.querySelectorAll('.slide')[index];
+        if (!slide) return;
+        const view = previewContent.getBoundingClientRect();
+        const box = slide.getBoundingClientRect();
+        const onScreen = Math.min(box.bottom, view.bottom) - Math.max(box.top, view.top);
+        const readable = onScreen >= Math.min(box.height, view.height) * 0.6;
+        // Within one slide, leave the preview where the person scrolled it
+        // unless that slide is mostly out of sight.
+        if (readable) {
+            followedSlide = index;
+            return;
+        }
+        const smooth = index !== followedSlide
+            && !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        followedSlide = index;
+        scrolledByHand = false;
+        previewContent.scrollTo({
+            top: previewContent.scrollTop + box.top - view.top - 20,
+            behavior: smooth ? 'smooth' : 'auto'
+        });
     }
 
     // ---------- Write / Slides view (phones; both show side by side on desktop) ----------
@@ -551,7 +709,13 @@ Enjoy creating your presentations!
     setView('write');
     renderMarkdown();
 
+    markdownEditor.addEventListener('click', followCursor);
+    markdownEditor.addEventListener('keyup', (event) => {
+        if (/^(Arrow|Page|Home|End)/.test(event.key)) followCursor();
+    });
+
     markdownEditor.addEventListener('input', () => {
+        if (insertingText) return; // the code that inserted the text handles the rest
         scheduleRender();
         scheduleDraftSave();
         if (!editTracked) {
@@ -585,8 +749,7 @@ Enjoy creating your presentations!
         if (before.length) prefix = before.endsWith('\n\n') ? '' : before.endsWith('\n') ? '\n' : '\n\n';
         const suffix = after.length && !after.startsWith('\n') ? '\n' : '';
 
-        markdownEditor.setRangeText(prefix + snippet.text + suffix, start, end, 'end');
-        markdownEditor.focus();
+        typeIntoEditor(prefix + snippet.text + suffix, start, end);
 
         if (snippet.select) {
             const from = start + prefix.length + snippet.text.indexOf(snippet.select);
@@ -704,9 +867,10 @@ Enjoy creating your presentations!
         fitPresentedSlide();
     }
 
-    // Start from the slide currently at the top of the preview, if it is on screen.
+    // Start from the slide at the top of the preview if the person scrolled to
+    // it. If the preview only moved by following the cursor, start at slide 1.
     function firstVisibleSlideIndex(slides) {
-        if (getComputedStyle(previewPanel).visibility === 'hidden') return 0;
+        if (getComputedStyle(previewPanel).visibility === 'hidden' || !scrolledByHand) return 0;
         const top = previewContent.getBoundingClientRect().top;
         const index = slides.findIndex((slide) => slide.getBoundingClientRect().bottom > top + 40);
         return index === -1 ? 0 : index;
@@ -826,8 +990,21 @@ Enjoy creating your presentations!
         }
     }
 
-    exportPdfBtn.addEventListener('click', () => {
-        fileNameInput.value = 'presentation.pdf';
+    // Name files after the deck's first heading, not "presentation" every time.
+    function suggestedFileName() {
+        const heading = previewContent.querySelector('.slide h1, .slide h2');
+        const name = (heading ? heading.textContent : '')
+            .replace(/[\\/:*?"<>|\u0000-\u001f]/g, ' ')
+            .replace(/\s+/g, ' ')
+            .trim()
+            .slice(0, 60)
+            .replace(/[. ]+$/, '');
+        return name || 'presentation';
+    }
+
+    exportPdfBtn.addEventListener('click', async () => {
+        await flushRender();
+        fileNameInput.value = `${suggestedFileName()}.pdf`;
         const radio = exportModal.querySelector(`input[name="pdfOrientation"][value="${readOrientation()}"]`);
         if (radio) radio.checked = true;
         openModal(exportModal, fileNameInput);
@@ -836,7 +1013,17 @@ Enjoy creating your presentations!
 
     cancelExportBtn.addEventListener('click', () => closeModal(exportModal));
 
+    // The PDF libraries load alongside the page instead of holding it up, so
+    // on a slow connection they may still be on their way.
+    function pageLoaded() {
+        if (document.readyState === 'complete') return Promise.resolve();
+        return new Promise((resolve) => window.addEventListener('load', resolve, { once: true }));
+    }
+
     async function exportToPdf(fileName, orientation) {
+        if (document.readyState !== 'complete') showNotification('Getting the PDF tools…');
+        await pageLoaded();
+
         const jsPDFCtor = window.jspdf && window.jspdf.jsPDF;
         const renderToCanvas = typeof window.html2canvas === 'function'
             ? window.html2canvas
@@ -986,10 +1173,27 @@ Enjoy creating your presentations!
         if (file) {
             const reader = new FileReader();
             reader.onload = (event) => {
+                const previous = markdownEditor.value;
+                const worthKeeping = previous.trim() && previous !== SAMPLE_CONTENT;
                 setEditorValue(event.target.result);
-                scheduleDraftSave();
+                saveDraftNow();
                 hideBanner();
-                showNotification('File imported.');
+                if (worthKeeping) {
+                    showBanner(`Opened ${file.name} in place of your previous slides.`, [
+                        {
+                            label: 'Undo',
+                            primary: true,
+                            onClick: () => {
+                                setEditorValue(previous);
+                                saveDraftNow();
+                                hideBanner();
+                            }
+                        },
+                        { label: 'Dismiss', onClick: hideBanner }
+                    ]);
+                } else {
+                    showNotification('File imported.');
+                }
                 track('import');
             };
             reader.onerror = () => {
@@ -1002,29 +1206,41 @@ Enjoy creating your presentations!
 
     // ---------- Save (Markdown / Text / HTML) ----------
     function stripMarkdown(md) {
-        return md
-            .replace(/```[\s\S]*?```/g, (block) => block.replace(/```\w*\n?|```/g, ''))
+        const stripText = (text) => text
+            .replace(/^-{3,}[ \t]*$/gm, '\n----------\n')
             .replace(/^#{1,6}\s+/gm, '')
-            .replace(/\*\*(.*?)\*\*/g, '$1')
-            .replace(/__(.*?)__/g, '$1')
-            .replace(/\*(.*?)\*/g, '$1')
-            .replace(/_(.*?)_/g, '$1')
-            .replace(/`([^`]+)`/g, '$1')
+            .replace(/^>\s?/gm, '')
+            .replace(/^([ \t]*)[-*+]\s+/gm, '$1• ')
             .replace(/!\[(.*?)\]\(.*?\)/g, '$1')
             .replace(/\[(.*?)\]\(.*?\)/g, '$1')
-            .replace(/^>\s?/gm, '')
-            .replace(/^[-*+]\s+/gm, '• ')
-            .replace(/^\d+\.\s+/gm, '')
-            .replace(/^-{3,}\s*$/gm, '\n----------\n')
+            // Only paired markers that hug a word count as formatting, so
+            // snake_case names and sums like 2*3*4 come through intact.
+            .replace(/(^|[^\w*])\*\*(?=\S)(.+?)\*\*(?![\w*])/gm, '$1$2')
+            .replace(/(^|\W)__(?=\S)(.+?)__(?!\w)/gm, '$1$2')
+            .replace(/(^|[^\w*])\*(?=[^\s*])(.+?)\*(?![\w*])/gm, '$1$2')
+            .replace(/(^|\W)_(?=\S)(.+?)_(?!\w)/gm, '$1$2');
+
+        // Code is copied as it is; only the text around it is cleaned.
+        return md
+            .slice(frontMatterLength(md))
+            .split(/(```[\s\S]*?```|`[^`\n]+`)/)
+            .map((part, i) => {
+                if (i % 2 === 0) return stripText(part);
+                return part.startsWith('```')
+                    ? part.replace(/^```[^\n]*\n?/, '').replace(/```$/, '')
+                    : part.slice(1, -1);
+            })
+            .join('')
             .trim();
     }
 
-    // Uses the same sanitized slide builder as the preview. Mermaid blocks
-    // are exported as their source code, not as rendered diagrams.
+    // Uses the same sanitized slide builder as the preview, with the diagrams
+    // the preview has already drawn. Any that could not be drawn stay as code.
     function buildStandaloneHtml(markdownText) {
-        const slideMarkup = buildSlides(markdownText)
-            .map((slide) => slide.outerHTML)
-            .join('\n');
+        const slides = buildSlides(parseMarkdown(markdownText).html);
+        placeCachedDiagrams(slides);
+        const slideMarkup = slides.map((slide) => slide.outerHTML).join('\n');
+        const title = suggestedFileName().replace(/&/g, '&amp;').replace(/</g, '&lt;');
 
         return `<!DOCTYPE html>
 <html lang="en">
@@ -1032,7 +1248,7 @@ Enjoy creating your presentations!
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light">
-<title>SlideForge Export</title>
+<title>${title === 'presentation' ? 'SlideForge Export' : title}</title>
 <style>
   body { margin: 0; padding: 40px 16px; background: #e4e8ee; color: #2b3647; font-family: "Source Serif 4", Georgia, "Times New Roman", serif; }
   .slide { position: relative; max-width: 880px; margin: 0 auto 28px; padding: 6% 7% 7%; min-height: 380px; background: #fff; border-radius: 6px; box-shadow: 0 1px 2px rgba(18,26,38,.1), 0 18px 40px -18px rgba(18,26,38,.35); line-height: 1.55; }
@@ -1055,6 +1271,10 @@ Enjoy creating your presentations!
   .slide th, .slide td { padding: .55em .8em; text-align: left; border-bottom: 1px solid #dde3ec; }
   .slide th { font-weight: 650; border-bottom: 2px solid #121a26; }
   .slide img { max-width: 100%; height: auto; }
+  .slide .mermaid { display: flex; justify-content: center; margin: 1em 0; overflow-x: auto; }
+  .slide .mermaid svg { max-width: 100%; height: auto; }
+  .slide .mermaid foreignObject { overflow: visible; }
+  .slide .mermaid-error { margin: 1em 0; padding: .7em 1em; border-left: 3px solid #b42318; background: #fdf1ef; color: #8f1d12; }
   .slide-number { position: absolute; right: 1.4em; bottom: 1em; font-family: system-ui, sans-serif; font-size: .78em; color: #5f6b7e; }
   @media print { body { background: #fff; padding: 0; } .slide { box-shadow: none; border-radius: 0; margin: 0; max-width: none; page-break-after: always; } .slide::before, .slide-number { display: none; } }
 </style>
@@ -1077,15 +1297,16 @@ ${slideMarkup}
         URL.revokeObjectURL(url);
     }
 
-    saveBtn.addEventListener('click', () => {
-        saveFileNameInput.value = 'presentation';
+    saveBtn.addEventListener('click', async () => {
+        await flushRender();
+        saveFileNameInput.value = suggestedFileName();
         openModal(saveModal, saveFileNameInput);
         saveFileNameInput.select();
     });
 
     cancelSaveBtn.addEventListener('click', () => closeModal(saveModal));
 
-    confirmSaveBtn.addEventListener('click', () => {
+    confirmSaveBtn.addEventListener('click', async () => {
         const baseName = saveFileNameInput.value.trim() || 'presentation';
         const saveTypeInput = document.querySelector('input[name="saveType"]:checked');
         const markdownText = markdownEditor.value;
@@ -1110,6 +1331,7 @@ ${slideMarkup}
                 break;
             case 'html':
                 if (!librariesReady()) return;
+                await flushRender(); // let diagrams finish drawing
                 content = buildStandaloneHtml(markdownText);
                 fileName = `${baseName}.html`;
                 mimeType = 'text/html';

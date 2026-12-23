@@ -28,7 +28,10 @@ const config = fs.readFileSync(path.join(ROOT, 'config.js'), 'utf8');
 const endpoint = (config.match(/analyticsEndpoint: '([^']*)'/) || [])[1] || '';
 const MIME = { '.html': 'text/html; charset=utf-8', '.css': 'text/css', '.js': 'text/javascript', '.json': 'application/json', '.png': 'image/png', '.woff2': 'font/woff2', '.txt': 'text/plain' };
 
+let configSuffix = ''; // stands in for a new release
+let offline = false;
 const server = http.createServer((req, res) => {
+    if (offline) return req.socket.destroy();
     let p = decodeURIComponent(req.url.split('?')[0]);
     if (p === '/share-target') p = '/';
     if (p === '/') p = '/index.html';
@@ -38,6 +41,7 @@ const server = http.createServer((req, res) => {
         return res.end('not found');
     }
     res.writeHead(200, { 'Content-Type': MIME[path.extname(file)] || 'application/octet-stream', ...globalHeaders });
+    if (p === '/config.js') return res.end(fs.readFileSync(file, 'utf8') + configSuffix);
     fs.createReadStream(file).pipe(res);
 });
 
@@ -124,6 +128,85 @@ const eventNames = (log) => log.counts
         pdf.slice(0, 5).toString() === '%PDF-' && (pdf.toString('latin1').match(/\/Type\s*\/Page[^s]/g) || []).length === 3);
     await sleep(300);
 
+    // ----- Editing: nothing gets lost, preview keeps up -----
+    const editor = page.locator('#markdownEditor');
+    const bar = (text) => ({ name: 'other.md', mimeType: 'text/markdown', buffer: Buffer.from(text) });
+    const slideTexts = () => page.$$eval('.slide', (all) => all.map((s) => s.innerText.replace(/\s+/g, ' ').trim()));
+    const draft = () => page.evaluate(() => localStorage.getItem('slideforge-draft'));
+
+    await editor.fill('# My work');
+    await sleep(400);
+    await page.setInputFiles('#fileInput', bar('# Imported\r\n\r\ntext'));
+    await page.waitForSelector('#banner:not([hidden])');
+    check('import replaces the deck and offers Undo', (await editor.inputValue()) === '# Imported\n\ntext');
+    await page.click('#bannerActions .btn-primary');
+    check('import: Undo brings the previous deck and draft back', (await editor.inputValue()) === '# My work' && (await draft()) === '# My work');
+    await page.setInputFiles('#fileInput', bar('# Imported'));
+    await sleep(300);
+    await editor.focus();
+    await page.keyboard.press('ControlOrMeta+z');
+    check('import: the keyboard undo also restores the deck exactly', (await editor.inputValue()) === '# My work');
+    await page.click('[data-insert="table"]');
+    await editor.focus();
+    await page.keyboard.press('ControlOrMeta+z');
+    check('insert button can be undone from the keyboard', (await editor.inputValue()) === '# My work');
+
+    await editor.fill('# A\n\nSome text\n---\n# B\n\nTitle\n===');
+    await sleep(400);
+    check('"---" right under text starts a new slide', (await slideTexts()).join('|') === 'A Some text 1/2|B Title 2/2', JSON.stringify(await slideTexts()));
+    await editor.fill('---\ntitle: Hi\ntags:\n  - a\n---\n\n# One\n\n---\n\n# Two');
+    await sleep(400);
+    check('front matter is not shown as a slide', (await slideTexts()).join('|') === 'One 1/2|Two 2/2', JSON.stringify(await slideTexts()));
+    await editor.fill('---\n\n# One\n\n---\n\n---\n\n# Two');
+    await sleep(400);
+    check('a leading "---" adds no blank slide, a deliberate blank one stays', (await page.locator('.slide').count()) === 3);
+
+    await editor.fill(Array.from({ length: 12 }, (_, i) => `# S${i + 1}\n\ntext`).join('\n\n---\n\n'));
+    await sleep(900);
+    const onScreen = (n) => page.evaluate((index) => {
+        const view = document.getElementById('previewContent').getBoundingClientRect();
+        const box = document.querySelectorAll('.slide')[index].getBoundingClientRect();
+        return box.top >= view.top - 1 && box.top < view.bottom - 100;
+    }, n - 1);
+    check('preview follows the cursor to the last slide', await onScreen(12));
+    await editor.focus();
+    await page.keyboard.press('ControlOrMeta+Home');
+    await sleep(900);
+    check('preview follows the cursor back to the first slide', await onScreen(1));
+
+    await editor.fill('# D\n\n```mermaid\nflowchart LR\n  A-->B\n```\n\n---\n\n# E');
+    await page.waitForSelector('.slide .mermaid svg');
+    await page.evaluate(() => {
+        window.blinks = 0;
+        new MutationObserver(() => {
+            if (!document.querySelector('.slide .mermaid svg')) window.blinks++;
+        }).observe(document.getElementById('previewContent'), { childList: true, subtree: true });
+    });
+    await editor.pressSequentially(' more text', { delay: 230 });
+    await sleep(400);
+    check('typing elsewhere never makes a diagram blink', (await page.evaluate(() => window.blinks)) === 0);
+
+    const save = async (type) => {
+        await page.click('#moreBtn');
+        await page.click('#saveBtn');
+        await page.waitForSelector('#saveModal', { state: 'visible' });
+        await page.check(`input[name="saveType"][value="${type}"]`);
+        const [file] = await Promise.all([page.waitForEvent('download'), page.click('#confirmSaveBtn')]);
+        return { name: file.suggestedFilename(), text: fs.readFileSync(await file.path(), 'utf8') };
+    };
+    const web = await save('html');
+    check('web page export contains the drawn diagram', /class="mermaid"[\s\S]*<svg/.test(web.text) && !web.text.includes('language-mermaid'));
+    check('files are named after the first heading', web.name === 'D.html', web.name);
+    await editor.fill('# T\n\nsnake_case_name, 2*3*4, **bold** and *soft*\n\n1. one\n* a *b*\n\n```sh\n# keep\n```');
+    await sleep(400);
+    const plain = await save('text');
+    check('plain text keeps names, sums, numbering and code intact',
+        plain.text === 'T\n\nsnake_case_name, 2*3*4, bold and soft\n\n1. one\n• a b\n\n# keep', JSON.stringify(plain.text));
+
+    await editor.fill('<img src=x onerror="window.hacked=1">\n\n<a title="<hr><img src=x onerror=window.hacked=1>">x</a>');
+    await sleep(500);
+    check('hostile markup stays inert', (await page.evaluate(() => window.hacked)) === undefined && (await page.locator('.slide [onerror]').count()) === 0);
+
     // ----- Feedback dialog -----
     await page.click('#moreBtn');
     await page.click('#feedbackBtn');
@@ -187,6 +270,26 @@ const eventNames = (log) => log.counts
     const width = await page.evaluate(() => document.querySelector('.slide .mermaid svg').getBoundingClientRect().width);
     check('phone: diagram renders at a real size in the Slides tab', width > 100, String(width));
     check('phone: no horizontal page overflow', await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+    await context.close();
+
+    // ----- Service worker: offline, and no stale code after a deploy -----
+    // Localhost counts as secure, so the worker can register there.
+    context = await browser.newContext();
+    if (LOCAL_LIBS) await context.route('https://cdn.jsdelivr.net/**', (route) => {
+        const m = route.request().url().match(/\/npm\/([^@/]+)@([^/]+)\/(.+)$/);
+        route.fulfill({ contentType: 'application/javascript', headers: { 'access-control-allow-origin': '*' }, body: fs.readFileSync(path.join(LOCAL_LIBS, `${m[1]}-${m[2]}`, 'package', m[3])) });
+    });
+    page = await context.newPage();
+    await page.goto(`http://localhost:${server.address().port}/`);
+    await page.evaluate(() => navigator.serviceWorker.ready);
+    await page.waitForFunction(() => navigator.serviceWorker.controller);
+    configSuffix = '\nwindow.newRelease = true;';
+    await page.reload();
+    check('a new release is used on the first visit', await page.evaluate(() => window.newRelease === true));
+    offline = true;
+    await page.reload();
+    await page.waitForSelector('.slide');
+    check('works offline', (await page.locator('.slide').count()) >= 4);
     await context.close();
 
     await browser.close();

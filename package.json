@@ -1,6 +1,6 @@
 {
   "name": "slideforge",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "private": true,
   "description": "Write Markdown, get slides. Live preview, Present mode, PDF export, Mermaid diagrams, and offline PWA support. No build step required.",
   "main": "index.html",

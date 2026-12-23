@@ -1,6 +1,6 @@
 // SlideForge service worker: installable PWA + offline use.
 // Bump CACHE_NAME whenever APP_SHELL files or CDN_ASSETS versions change.
-const CACHE_NAME = 'slideforge-v5';
+const CACHE_NAME = 'slideforge-v6';
 
 // '/index.html' is intentionally absent: with cleanUrls it redirects to '/',
 // and a cached redirect cannot be served for a page navigation.
@@ -79,22 +79,26 @@ self.addEventListener('fetch', (event) => {
         return;
     }
 
-    // Same-origin static files: serve cached, refresh in the background.
+    // Same-origin files. Fonts and icons never change under the same name, so
+    // cache first. Scripts and styles go network first, like the page itself:
+    // serving them from cache paired a new page with the previous release's
+    // code on the first visit after every deploy.
     if (url.origin === self.location.origin) {
+        const permanent = /^\/(fonts|icons)\//.test(url.pathname);
         event.respondWith((async () => {
             const cached = await caches.match(request);
-            const network = fetch(request).then((response) => {
+            if (cached && permanent) return cached;
+            try {
+                const response = await fetch(request);
                 if (response.ok) {
                     const copy = response.clone();
                     caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
                 }
                 return response;
-            });
-            if (cached) {
-                network.catch(() => {}); // offline refresh failure is fine
-                return cached;
+            } catch (error) {
+                if (cached) return cached;
+                throw error;
             }
-            return network;
         })());
     }
     // Anything else: let the browser handle it normally.

@@ -6,10 +6,10 @@ Write Markdown, get slides. A browser-based editor with live preview, a full-scr
 
 ## Features
 
-- **Live split-pane editor** — Markdown on the left, true 16:9 slides on the right
-- **Present mode** — full screen, arrow keys or swipe, tap to advance; starts from the slide you are looking at
+- **Live split-pane editor** — Markdown on the left, true 16:9 slides on the right; the preview follows your cursor
+- **Present mode** — full screen, arrow keys or swipe, tap to advance; starts from the slide you scrolled to, otherwise the first
 - **Insert shortcuts** — New slide, Heading, List, Table and Diagram buttons above the editor, so phones never need to type `---` or pipes
-- **Slide-per-`---`** — three hyphens on their own line starts a new slide
+- **Slide-per-`---`** — three hyphens on their own line always start a new slide, even directly under text; front matter at the top of a file is skipped
 - **Mermaid diagrams** — fenced ` ```mermaid ` blocks render as flowcharts, sequence diagrams and more; the 3.5 MB library loads only when a deck has one
 - **PDF export** — one slide per page via `jsPDF` + `html2canvas-pro`; choose landscape (slides) or portrait (long text and tables)
 - **Native print**, **Import** (`.md`/`.txt`/`.html`), and **Save a copy** as Markdown, plain text, or a standalone web page
@@ -169,7 +169,6 @@ bash scripts/verify-sri.sh                 # compare every hash with what the CD
 - **Share into SlideForge is Android/Chrome only.** iOS Safari doesn't support the Web Share Target API. Sharing *out* works everywhere.
 - **Only shared text is accepted, not files.** Receiving a `.md` file would need a POST share target handled by the service worker.
 - **Autosave is a safety net, not storage.** Safari can clear site data after about a week without a visit. Use **Save** for anything you want to keep.
-- **HTML export keeps Mermaid blocks as source code**, not rendered diagrams.
 - **Diagrams need the network the first time.** Mermaid is fetched when a deck first contains a diagram, then cached; offline before that, diagram blocks show as code.
 - **Bullet colour is lost in PDF export** (the amber markers render black), a `html2canvas` limitation.
 - **Very long slides shrink to fit one PDF page** rather than spanning pages (by design).
