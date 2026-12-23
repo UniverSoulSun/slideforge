@@ -39,7 +39,7 @@
     "live-server": "1.2.2",
     "marked": "18.4.2",
     "mermaid": "11.17.2",
-    "playwright": "1.65.1",
+    "playwright": "1.66.1",
     "serve": "14.2.8"
   }
 }
